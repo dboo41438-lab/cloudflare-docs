@@ -33,7 +33,9 @@ First, you configure a Cloud Connector rule that specifies:
 - The cloud provider and a supported cloud service that will accept traffic.
 - The traffic that will be routed to that cloud service.
 
-Then, Cloudflare will create the [necessary configurations](#applied-configurations) so that the content is accessible for requests matching your Cloud Connector rule. Your object storage bucket must be publicly accessible for Cloud Connector to work.
+Then, Cloudflare will create the [necessary configurations](#applied-configurations) so that the content is accessible for requests matching your Cloud Connector rule. Cloud Connector routes requests but does not authenticate them. Without separate origin authentication, your object storage bucket must be publicly accessible.
+
+For private Amazon S3 and Google Cloud Storage buckets, you can combine Cloud Connector with a [Request Header Transform Rule that signs origin requests](/rules/transform/examples/sign-private-storage-requests/). The signing functions require separate access.
 
 Cloud Connector rules are evaluated last in the [request evaluation workflow](/ruleset-engine/reference/phases-list/). When a Cloud Connector rule matches and other rules have modified the same settings (such as the `Host` header), the Cloud Connector rule takes precedence.
 

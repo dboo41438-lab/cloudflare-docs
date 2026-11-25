@@ -1,0 +1,160 @@
+---
+title: Sign requests to private S3 and GCS buckets
+pcx_content_type: example
+description: Use Request Header Transform Rules to sign private Amazon S3 and Google Cloud Storage reads with SigV4 and automatic UTC date headers.
+products:
+  - rules
+sidebar:
+  order: 20
+---
+
+Use [`sign_sigv4_hmac_sha256()`](/ruleset-engine/rules-language/functions/#sign_sigv4_hmac_sha256) to authenticate origin requests without a Worker. Use [`format_date()`](/ruleset-engine/rules-language/functions/#format_date) to generate the date headers automatically.
+
+These examples sign `GET` and `HEAD` requests for one object, `/test.txt`, with an empty query string and body. They do not implement general-purpose request canonicalization, uploads, or presigned URLs.
+
+## Prerequisites
+
+- Access to the HMAC signing and `sha256()` functions. These require a specific entitlement. Contact your account team to enable access.
+- A private bucket containing a harmless `test.txt` object, and credentials restricted to reading that object.
+- A [Cloud Connector rule](/rules/cloud-connector/) routing `storage.example.com` to the bucket's HTTPS API endpoint, with **Full (strict)** SSL/TLS.
+
+Use a virtual-hosted endpoint: `<BUCKET_NAME>.s3.<REGION>.amazonaws.com` for S3, or `<BUCKET_NAME>.storage.googleapis.com` for GCS. Do not use an S3 website endpoint or a GCS browser URL.
+
+For GCS, use an [HMAC access ID and secret](https://cloud.google.com/storage/docs/authentication/hmackeys), not a service account's RSA private key. Keep public access prevention turned on. For S3, keep Block Public Access turned on.
+
+:::caution[Origin authentication is not visitor authorization]
+Any visitor who matches the rule can trigger a signed origin read. Protect the public hostname with your own access controls if the object must remain private to visitors.
+
+Secrets in expressions are visible to anyone who can read the rule configuration. Restrict configuration access, use least-privilege credentials, and rotate them. Never return secrets or origin authorization headers in a response.
+:::
+
+## Rule filter
+
+Create a [Request Header Transform Rule](/rules/transform/request-header-modification/create-dashboard/) for the provider you use. To keep this example narrowly scoped, use this filter:
+
+```txt
+http.host eq "storage.example.com"
+and http.request.method in {"GET" "HEAD"}
+and http.request.uri.path eq "/test.txt"
+and http.request.uri.query eq ""
+and http.request.body.size eq 0
+and not any(http.request.headers.names[*] wildcard "x-amz-*")
+and not any(http.request.headers.names[*] wildcard "x-goog-*")
+and not any(http.request.headers.names[*] wildcard "authorization")
+```
+
+The header checks exclude caller-supplied storage authentication and extension headers. Additional provider headers can change the canonical request. Do not remove these checks without accounting for those headers in the signature.
+
+## Automatic date and payload headers
+
+In the same rule, configure the following header operations for your provider:
+
+| Provider | Header name | Operation | Value |
+| --- | --- | --- | --- |
+| S3 | `x-amz-date` | Set dynamic | `format_date(http.request.timestamp.sec, "%Y%m%dT%H%M%SZ")` |
+| S3 | `x-amz-content-sha256` | Set static | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+| GCS | `x-goog-date` | Set dynamic | `format_date(http.request.timestamp.sec, "%Y%m%dT%H%M%SZ")` |
+| GCS | `x-goog-content-sha256` | Set static | `e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855` |
+
+Only set the two headers for the provider you use. The static value is the SHA-256 hash of an empty body.
+
+The `Authorization` expressions use the same request timestamp directly. They do not read the date header being set. [Fields are immutable within a phase](/ruleset-engine/about/rules/#field-values-during-rule-evaluation), so another header expression cannot read that newly computed value.
+
+## Authorization header
+
+Set `Authorization` to a **dynamic** value using the expression for your provider. Replace every occurrence of each placeholder consistently.
+
+The `\x0a` escape represents a newline in the Rules language. Keep the blank lines and the sorted, lowercase signed header names unchanged.
+
+### Amazon S3
+
+Replace `<BUCKET_NAME>`, `<REGION>`, `<ACCESS_KEY_ID>`, and `<SECRET_ACCESS_KEY>`. The Region must match the bucket endpoint and the credential scope.
+
+```txt
+concat(
+  "AWS4-HMAC-SHA256 Credential=<ACCESS_KEY_ID>/",
+  format_date(http.request.timestamp.sec, "%Y%m%d"),
+  "/<REGION>/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=",
+  sign_sigv4_hmac_sha256(
+    concat(
+      "AWS4-HMAC-SHA256\x0a",
+      format_date(http.request.timestamp.sec, "%Y%m%dT%H%M%SZ"),
+      "\x0a",
+      format_date(http.request.timestamp.sec, "%Y%m%d"),
+      "/<REGION>/s3/aws4_request\x0a",
+      encode_hex(sha256(concat(
+        http.request.method,
+        "\x0a",
+        http.request.uri.path,
+        "\x0a\x0ahost:<BUCKET_NAME>.s3.<REGION>.amazonaws.com\x0ax-amz-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\x0ax-amz-date:",
+        format_date(http.request.timestamp.sec, "%Y%m%dT%H%M%SZ"),
+        "\x0a\x0ahost;x-amz-content-sha256;x-amz-date\x0ae3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      )))
+    ),
+    "<SECRET_ACCESS_KEY>",
+    http.request.timestamp.sec,
+    "<REGION>",
+    "s3",
+    "AWS4",
+    "aws4_request"
+  )
+)
+```
+
+For temporary AWS credentials, also set `x-amz-security-token` to the session token. In the canonical-request expression, insert `"\x0ax-amz-security-token:<SESSION_TOKEN>"` immediately after the date `format_date()` call, before the existing `"\x0a\x0ahost;..."` argument. Append `;x-amz-security-token` to **both** signed-header lists. Use the same token in the header and canonical request. Update or remove the rule before the credentials expire. The signing function does not obtain or refresh credentials.
+
+For the complete protocol requirements, refer to [AWS Signature Version 4 header authentication](https://docs.aws.amazon.com/AmazonS3/latest/API/sig-v4-header-based-auth.html).
+
+### Google Cloud Storage
+
+Replace `<BUCKET_NAME>`, `<HMAC_ACCESS_ID>`, and `<HMAC_SECRET>`. Use the HMAC secret text as issued, without Base64 decoding it.
+
+```txt
+concat(
+  "GOOG4-HMAC-SHA256 Credential=<HMAC_ACCESS_ID>/",
+  format_date(http.request.timestamp.sec, "%Y%m%d"),
+  "/auto/storage/goog4_request, SignedHeaders=host;x-goog-content-sha256;x-goog-date, Signature=",
+  sign_sigv4_hmac_sha256(
+    concat(
+      "GOOG4-HMAC-SHA256\x0a",
+      format_date(http.request.timestamp.sec, "%Y%m%dT%H%M%SZ"),
+      "\x0a",
+      format_date(http.request.timestamp.sec, "%Y%m%d"),
+      "/auto/storage/goog4_request\x0a",
+      encode_hex(sha256(concat(
+        http.request.method,
+        "\x0a",
+        http.request.uri.path,
+        "\x0a\x0ahost:<BUCKET_NAME>.storage.googleapis.com\x0ax-goog-content-sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855\x0ax-goog-date:",
+        format_date(http.request.timestamp.sec, "%Y%m%dT%H%M%SZ"),
+        "\x0a\x0ahost;x-goog-content-sha256;x-goog-date\x0ae3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+      )))
+    ),
+    "<HMAC_SECRET>",
+    http.request.timestamp.sec,
+    "auto",
+    "storage",
+    "GOOG4",
+    "goog4_request"
+  )
+)
+```
+
+For the complete protocol requirements, refer to [GCS canonical requests](https://cloud.google.com/storage/docs/authentication/canonical-requests) and [signatures](https://cloud.google.com/storage/docs/authentication/signatures).
+
+## Verify the configuration
+
+Create a [Cache Rule that bypasses caching](/cache/how-to/cache-rules/settings/#bypass-cache) for `storage.example.com` while validating origin authentication. This prevents a cached response from hiding an origin authentication failure.
+
+Send requests without storage credentials or date headers:
+
+```bash
+curl -i https://storage.example.com/test.txt
+curl -I https://storage.example.com/test.txt
+```
+
+Expect a successful object read and matching content. An unsigned request directly to the private origin must fail. Also test that an incorrect signing secret fails when caching is bypassed.
+
+Before broadening the rule, implement the provider's canonicalization requirements for every permitted path, query parameter, and header. Ensure later rules do not change the signed host, path, or headers. This example uses a literal origin hostname because Cloud Connector sets the origin `Host` after the Transform Rule runs.
+
+Review caching and visitor authorization together before allowing cache hits. Monitor origin errors and rotate credentials. For S3, consider [server access logs, CloudTrail data events, and CloudWatch metrics](https://docs.aws.amazon.com/AmazonS3/latest/userguide/monitoring-overview.html). Storage requests, data transfer, and logging can incur [S3 charges](https://aws.amazon.com/s3/pricing/) or [GCS charges](https://cloud.google.com/storage/pricing).
